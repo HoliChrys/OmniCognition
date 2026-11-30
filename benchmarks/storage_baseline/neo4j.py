@@ -119,8 +119,9 @@ def _account_token(api: str, admin: str, account: str, ctx: str, out_dir: str) -
     return body["token"]
 
 
-def migrate(work: str, ns: str, api: str, token_file: str, tokens_dir: str) -> Dict:
-    from metacog.store import Neo4jBackend, PickleBackend, StoreNotFound
+def migrate(work: str, ns: str, api: str, token_file: str, tokens_dir: str,
+            *, backend: str = "neo4j") -> Dict:
+    from metacog.store import PickleBackend, StoreNotFound, open_graph_backend
 
     with open(token_file, encoding="utf-8") as fh:
         admin = fh.read().strip()
@@ -131,8 +132,8 @@ def migrate(work: str, ns: str, api: str, token_file: str, tokens_dir: str) -> D
         tok = (_account_token(api, admin, account, f"{ns}.{ctx}", tokens_dir)
                if account else admin)
         snap = PickleBackend(path).load()
-        be = Neo4jBackend(context_path=ctx, account=account, api_url=api, token=tok,
-                          namespace=ns)
+        be = open_graph_backend(context_path=ctx, account=account, kind=backend,
+                                api_url=api, token=tok, namespace=ns)
         try:
             be.load()
             raise SystemExit(f"{be.location} already holds a store: a fresh namespace only")
@@ -150,7 +151,7 @@ def migrate(work: str, ns: str, api: str, token_file: str, tokens_dir: str) -> D
                        "written": be.last_commit.get("written"), "seconds": round(dt, 2),
                        "reloaded_same_order": same}
         print(f"[migrate] {key:40s} {len(snap['points']):4d} points in {dt:6.1f} s "
-              f"order {'ok' if same else 'DIFFERENT'}", file=sys.stderr)
+              f"order {'ok' if same else 'DIFFERENT'}", file=sys.stderr, flush=True)
         if not same:
             raise SystemExit(f"{key}: the reloaded points differ from the pickle")
     return report
@@ -160,12 +161,14 @@ def factory(storage_root: str, notes_root: Optional[str]) -> Any:
     """`harness.default_memory_factory` on Neo4jBackend : the same proxy, the same shared
     models ; a narrow account's store under the account's own token."""
     from benchmarks.storage_baseline import harness as H
-    from metacog.store import backend_name
-    from metacog.store.neo4j_backend import store_token
+    from metacog.store import GRAPH_STORES, backend_name
+    from metacog.store.graph_backend import store_token
     from metacog.tachikoma_gate import ContextualMemory
 
-    if backend_name() != "neo4j":
-        raise SystemExit("factory: METACOG_STORE=neo4j is required")
+    if backend_name() not in GRAPH_STORES:
+        raise SystemExit(
+            f"factory: METACOG_STORE must be one of {sorted(GRAPH_STORES)}, "
+            f"got {backend_name()!r}")
     tokens_dir = os.environ.get(ENV_ACCOUNT_TOKENS, "")
 
     class _Proxy(ContextualMemory):
@@ -198,9 +201,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     m.add_argument("--api", required=True)
     m.add_argument("--token-file", required=True)
     m.add_argument("--account-tokens", required=True)
+    m.add_argument("--backend", default="neo4j", choices=("neo4j", "falkordb", "graph"))
     m.add_argument("--out", default=None)
     a = ap.parse_args(argv)
-    rep = migrate(a.work, a.namespace, a.api.rstrip("/"), a.token_file, a.account_tokens)
+    rep = migrate(a.work, a.namespace, a.api.rstrip("/"), a.token_file, a.account_tokens,
+                  backend=a.backend)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(rep, fh, indent=1)

@@ -1,35 +1,30 @@
-"""The live harness of the `neo4j` store tests (OO·V2·M3, Linear TAC2-1157 / OO2-9).
+"""The live harness of the graph store tests (OO·V2·M3 / FK·V1·M5, TAC-3699).
 
-The tests marked `neo4j` run `Memory` on `Neo4jBackend` against a REAL tachikoma API and
-its REAL Neo4j — not a fake : the point of the backend is what that pair does (the
-governed write, the row, the node). They are not part of the offline suite : without
-`OMNI_TEST_API_URL` they are SKIPPED, and `-rs` says why. Once it is set, everything they
-need is required — an unreachable API or Neo4j FAILS, it never skips.
+The tests marked `neo4j` run `Memory` on `Neo4jBackend` OR `FalkorDBBackend` against a
+REAL tachikoma API and its REAL graph database (Neo4j or FalkorDB) — not a fake : the
+point of the backend is what that pair does (the governed write, the row, the node).
+They are not part of the offline suite : without `OMNI_TEST_API_URL` they are SKIPPED,
+and `-rs` says why. Once it is set, everything they need is required — an unreachable
+API or graph database FAILS, it never skips.
 
 Environment :
 
-* `OMNI_TEST_API_URL`     the API (a test instance, never a served one) ;
-* `OMNI_TEST_TOKEN_FILE`  a file holding an admin bearer of that API (never on a command
-                          line) — the owner the stores are written under ;
-* `OMNI_TEST_NEO4J_HTTP`  the Neo4j HTTP endpoint behind that API (`http://127.0.0.1:7475`),
-                          read with `NEO4J_USER` (default `neo4j`) / `NEO4J_PASSWORD` from the
-                          environment : the measures read the NODES, where the data lands.
+* `OMNI_TEST_API_URL`        the API (a test instance, never a served one) ;
+* `OMNI_TEST_TOKEN_FILE`     a file holding an admin bearer of that API (never on a
+                             command line) — the owner the stores are written under ;
+* `OMNI_TEST_GRAPH_ENGINE`   `neo4j` or `falkordb` (inferred from `OMNI_TEST_FALKORDB_URL`
+                             or `OMNI_TEST_NEO4J_HTTP` when unset) ;
+* `OMNI_TEST_NEO4J_HTTP`     the Neo4j HTTP endpoint behind that API (`http://127.0.0.1:7475`),
+                             read with `NEO4J_USER` (default `neo4j`) / `NEO4J_PASSWORD` ;
+* `OMNI_TEST_FALKORDB_URL`   the FalkorDB redis:// endpoint behind that API ;
+* `OMNI_TEST_FALKORDB_GRAPH` the FalkorDB graph name (default `tachikoma`) ;
+* `OMNI_TEST_STORE`          optional `METACOG_STORE` override (default = active engine).
 
-ISOLATION OF THE TEST DATA. Every store lives under ONE test namespace, `oo2t.pool`
-(`OMNI_TEST_NAMESPACE`) : omni's `ctx` is `oo2t.pool.<ctx>` (`METACOG_NEO4J_NAMESPACE`), and
-each test writes its own contexts (`c1`…, the eight of `test_context_isolation`). Nothing
-lands in a real context. The contexts are created once through the API's hierarchy and
-KEPT : creating contexts is not free on the graph — each one adds a hierarchical tag chain,
-and `hierarchical_tags._DEDUP` (run by EVERY register) grew from 0.3 s at 61 chains to
-9-25 s at 91 (measured 2026-11-03 on the test Neo4j, 84 of them from fresh per-test
-namespaces). So the namespace is fixed and its STORES must be empty when a run starts : the
-`live_ns` fixture refuses (fails) a context that already holds a store. Emptying them is
-the operator's cleanup, outside the suite (omni never deletes a memory record, so no test
-does) : the memory rows and nodes whose context starts with `oo2t.`.
+Every read-only Cypher assertion goes through `metacog.store.graph_port.GraphReadPort`
+using the common Cypher subset so the exact same live suite proves Neo4j and FalkorDB.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import urllib.error
@@ -39,8 +34,16 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
+from metacog.store.graph_port import (
+    DEFAULT_FALKORDB_GRAPH,
+    GraphReadPort,
+    open_graph_read_port,
+)
+
 API = os.environ.get("OMNI_TEST_API_URL", "").rstrip("/")
 NEO4J_HTTP = os.environ.get("OMNI_TEST_NEO4J_HTTP", "").rstrip("/")
+FALKORDB_URL = os.environ.get("OMNI_TEST_FALKORDB_URL", "").strip()
+FALKORDB_GRAPH = os.environ.get("OMNI_TEST_FALKORDB_GRAPH", DEFAULT_FALKORDB_GRAPH).strip()
 ROOT = "oo2t"
 NAMESPACE = os.environ.get("OMNI_TEST_NAMESPACE", f"{ROOT}.pool")
 
@@ -51,9 +54,44 @@ requires_live = [
 ]
 
 
+def graph_engine() -> str:
+    """Resolve the active graph engine (`neo4j` or `falkordb`)."""
+    explicit = os.environ.get("OMNI_TEST_GRAPH_ENGINE", "").strip().lower()
+    if explicit:
+        return explicit
+    if FALKORDB_URL and not NEO4J_HTTP:
+        return "falkordb"
+    return "neo4j"
+
+
+def store_backend_name() -> str:
+    """The `METACOG_STORE` backend used for the live suite (`neo4j` or `falkordb`)."""
+    explicit = os.environ.get("OMNI_TEST_STORE", "").strip().lower()
+    return explicit or graph_engine()
+
+
+def _open_port() -> GraphReadPort:
+    eng = graph_engine()
+    if eng == "falkordb":
+        assert FALKORDB_URL, "OMNI_TEST_FALKORDB_URL is required when OMNI_TEST_GRAPH_ENGINE=falkordb"
+        return open_graph_read_port(
+            "falkordb", url=FALKORDB_URL, graph_name=FALKORDB_GRAPH, timeout=60.0
+        )
+    if eng == "neo4j":
+        assert NEO4J_HTTP, "OMNI_TEST_NEO4J_HTTP is required by the neo4j store tests"
+        return open_graph_read_port(
+            "neo4j",
+            url=NEO4J_HTTP,
+            user=os.environ.get("NEO4J_USER", "neo4j"),
+            password=os.environ["NEO4J_PASSWORD"],
+            timeout=60.0,
+        )
+    raise AssertionError(f"unsupported OMNI_TEST_GRAPH_ENGINE={eng!r}")
+
+
 def token() -> str:
     path = os.environ.get("OMNI_TEST_TOKEN_FILE", "")
-    assert path, "OMNI_TEST_TOKEN_FILE is required by the neo4j store tests"
+    assert path, "OMNI_TEST_TOKEN_FILE is required by the graph store tests"
     with open(path, encoding="utf-8") as fh:
         return fh.read().strip()
 
@@ -72,20 +110,12 @@ def api(method: str, path: str, body: Optional[dict] = None,
 
 
 def cypher(query: str, **params: Any) -> List[Dict[str, Any]]:
-    """Rows of a read query on the Neo4j behind the test API."""
-    assert NEO4J_HTTP, "OMNI_TEST_NEO4J_HTTP is required by the neo4j store tests"
-    auth = base64.b64encode(
-        f"{os.environ.get('NEO4J_USER', 'neo4j')}:{os.environ['NEO4J_PASSWORD']}".encode())
-    req = urllib.request.Request(
-        f"{NEO4J_HTTP}/db/neo4j/tx/commit", method="POST",
-        data=json.dumps({"statements": [{"statement": query, "parameters": params}]}).encode(),
-        headers={"Authorization": f"Basic {auth.decode()}",
-                 "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        out = json.loads(r.read())
-    assert not out.get("errors"), out["errors"]
-    res = out["results"][0]
-    return [dict(zip(res["columns"], row["row"])) for row in res["data"]]
+    """Rows of a read query on the graph database behind the test API."""
+    port = _open_port()
+    try:
+        return port.execute_read(query, **params)
+    finally:
+        port.close()
 
 
 class Namespace:
@@ -177,11 +207,12 @@ def _create(level: str, body: dict, ok_if_exists: bool = False) -> None:
 
 @pytest.fixture
 def live_ns(monkeypatch):
-    """A fresh namespace, and `METACOG_STORE=neo4j` pointed at it (subprocesses
-    inherit it)."""
+    """A fresh namespace, and `METACOG_STORE` pointed at the active graph backend
+    (subprocesses inherit it)."""
     ns = shared_namespace("store")
-    monkeypatch.setenv("METACOG_STORE", "neo4j")
+    monkeypatch.setenv("METACOG_STORE", store_backend_name())
     monkeypatch.setenv("TACHIKOMA_API_URL", API)
     monkeypatch.setenv("OMNI_STORE_TOKEN", token())
+    monkeypatch.setenv("METACOG_GRAPH_NAMESPACE", ns.prefix)
     monkeypatch.setenv("METACOG_NEO4J_NAMESPACE", ns.prefix)
     return ns

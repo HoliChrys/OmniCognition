@@ -408,10 +408,10 @@ _N_KILLER = textwrap.dedent("""
     import os, signal, socket, sys, urllib.parse
     from metacog.defaults import SimpleEncoder
     from metacog.memory import Memory
-    from metacog.store import neo4j_backend as nb
+    from metacog.store import graph_backend as gb
     m = Memory(encoder=SimpleEncoder(), storage_path=sys.argv[1])
     m.ingest('this fact dies with the process', id='doomed')
-    real_call = nb.Neo4jBackend._call
+    real_call = gb.GraphBackend._call
     def dying_call(self, method, path, body=None):
         if method != 'POST':
             return real_call(self, method, path, body)
@@ -426,7 +426,7 @@ _N_KILLER = textwrap.dedent("""
         s.sendall(head + data[: len(data) // 2])      # half the batch reaches the API
         print('HALF-SENT', flush=True)
         os.kill(os.getpid(), signal.SIGKILL)
-    nb.Neo4jBackend._call = dying_call
+    gb.GraphBackend._call = dying_call
     m.save()
 """)
 

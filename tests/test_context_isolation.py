@@ -250,10 +250,11 @@ def gate(request, tmp_path, monkeypatch):
             else:
                 ns.ensure(ctx)
         ns.first_use = False
-        from tests.neo4j_live import API, token
-        monkeypatch.setenv("METACOG_STORE", "neo4j")
+        from tests.neo4j_live import API, store_backend_name, token
+        monkeypatch.setenv("METACOG_STORE", store_backend_name())
         monkeypatch.setenv("TACHIKOMA_API_URL", API)
         monkeypatch.setenv("OMNI_STORE_TOKEN", token())
+        monkeypatch.setenv("METACOG_GRAPH_NAMESPACE", ns.prefix)
         monkeypatch.setenv("METACOG_NEO4J_NAMESPACE", ns.prefix)
     import metacog.defaults as defaults
     monkeypatch.setattr(defaults, "make_encoder", lambda: SimpleEncoder())
@@ -594,13 +595,17 @@ def test_the_same_omni_id_in_two_contexts_is_two_nodes(neo4j_gate):
 def test_witness_a_broken_mapping_is_seen(neo4j_gate, monkeypatch):
     """POSITIVE WITNESS (rule 9): break the isolation on purpose — the backend files
     c''s store under c — and the measures above must SEE it, by rows and by nodes."""
+    from metacog.store import falkordb_backend as fb
+    from metacog.store import graph_backend as gb
     from metacog.store import neo4j_backend as nb
-    real = nb.scope_of
+    real = gb.scope_of
 
     def leaky(path):
         ctx, account = real(path)
         return (C if ctx == C2 else ctx), account
+    monkeypatch.setattr(gb, "scope_of", leaky)
     monkeypatch.setattr(nb, "scope_of", leaky)
+    monkeypatch.setattr(fb, "scope_of", leaky)
     g = neo4j_gate
     token = f"leak-{uuid.uuid4().hex[:8]}"
     g.remember(C2, f"The iso-beta vault code is {token}.", ["c1:leak"])

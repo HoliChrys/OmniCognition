@@ -89,3 +89,9 @@ namespace of a tachikoma API through `Neo4jBackend`; `factory` is the
 ## Child DOX Index
 
 No children.
+
+## FalkorDB & Graph Port Oracle (FK·V1·M5 / FK1-14, TAC-3699)
+
+- `graph.py` (and `neo4j.py`) support `--backend neo4j|falkordb|graph` on `migrate`
+  and `METACOG_STORE=neo4j|falkordb|graph` on `factory`, allowing the frozen 3-context
+  oracle and latency probe to run identically on both Neo4j and FalkorDB.
