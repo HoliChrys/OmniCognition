@@ -128,3 +128,16 @@ live API `scripts/migrate_pickle_to_neo4j.py --root … --apply --verify` twice
 ## Child DOX Index
 
 No children.
+
+## Dual-Stack Graph Port (FK·V1·M5 / FK1-13, TAC-3699)
+
+- `GraphBackend` (`graph_backend.py`) owns the shared ontology-API store protocol
+  (`/api/memory/points*`, single ACL door D6). `Neo4jBackend` (`neo4j_backend.py`,
+  `METACOG_STORE=neo4j`) and `FalkorDBBackend` (`falkordb_backend.py`,
+  `METACOG_STORE=falkordb`) both inherit from it (`METACOG_STORE=graph` is also
+  accepted). Namespace lookup checks `METACOG_GRAPH_NAMESPACE` then
+  `METACOG_NEO4J_NAMESPACE`.
+- `GraphReadPort` (`graph_port.py`) provides a read-only Cypher port in the common
+  subset (no `EXISTS {}`, `COUNT {}`, `elementId()`, `=~`), implemented by
+  `Neo4jHttpGraphPort` and `FalkorDBGraphPort` (`GRAPH.RO_QUERY` over RESP2).
+- All omni invariants (no edges, no hyperparameters, zero deletion) remain unchanged.

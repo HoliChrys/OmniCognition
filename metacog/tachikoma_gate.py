@@ -527,7 +527,7 @@ class ContextualMemory:
         journal = journal_for(key, path)
         m = Memory(storage_path=path, journal_path="auto", journal=journal,
                    encoder=encoder, reranker=reranker)
-        if require_state_mode() == "neo4j" and _listed(STATE_CONTEXTS_ENV, key):
+        if require_state_mode() in GRAPH_STATE_MODES and _listed(STATE_CONTEXTS_ENV, key):
             m.reindex_tags()            # the tag index is the points', never stored
         return m
 
@@ -1378,7 +1378,7 @@ def build_gated_app(storage_root: str, notes_root: str,
 #: local plugin (`bin/metacog-mcp.sh`, `~/.metacog`) and is never served —
 #: decision D9 of DESIGN_OMNI_ONTOLOGIE, a PROVISIONAL working hypothesis (not
 #: yet decided by Chrys, TAC2-1185): widening this set is the revert.
-SERVED_STORES = frozenset({"neo4j"})
+SERVED_STORES = frozenset({"neo4j", "falkordb", "graph"})
 
 
 #: Where the served gate keeps its usage journal (JC2-6, TAC2-1212 ; card J5 of
@@ -1414,7 +1414,8 @@ def require_journal_mode() -> str:
 #: the state as it was before the switch.
 STATE_ENV = "OMNI_STATE"
 STATE_CONTEXTS_ENV = "OMNI_STATE_CONTEXTS"
-STATE_MODES = frozenset({"", "sqlite", "neo4j"})
+GRAPH_STATE_MODES = frozenset({"neo4j", "falkordb", "graph"})
+STATE_MODES = frozenset({"", "sqlite"}) | GRAPH_STATE_MODES
 
 
 def require_state_mode() -> str:
@@ -1444,13 +1445,14 @@ def state_journal_for(key: str) -> Any:
     NOT failure-safe, unlike the usage journal : a state that cannot be loaded is
     refused (`CorruptStoreError`), because serving an empty wiki would re-ingest
     the notes over the real one."""
-    if require_state_mode() != "neo4j" or not _listed(STATE_CONTEXTS_ENV, key):
+    mode = require_state_mode()
+    if mode not in GRAPH_STATE_MODES or not _listed(STATE_CONTEXTS_ENV, key):
         return None
     from metacog.journal_state_neo4j import Neo4jStateJournal
-    from metacog.store.neo4j_backend import Neo4jBackend
+    from metacog.store import open_graph_backend
 
     ctx, _, account = key.partition("/accounts/")
-    return Neo4jStateJournal(Neo4jBackend(context_path=ctx, account=account))
+    return Neo4jStateJournal(open_graph_backend(context_path=ctx, account=account, kind=mode))
 
 
 def journal_for(key: str, path: str) -> Any:

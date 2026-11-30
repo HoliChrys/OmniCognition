@@ -126,3 +126,12 @@ module during development.
 ## Child DOX Index
 
 No children.
+
+## Dual-Engine Live Graph Harness (FK·V1·M5, TAC-3699)
+
+- `tests/neo4j_live.py` reads the graph through `metacog.store.graph_port.GraphReadPort`
+  and runs the live suite against Neo4j (`OMNI_TEST_NEO4J_HTTP`, `METACOG_STORE=neo4j`)
+  or FalkorDB (`OMNI_TEST_GRAPH_ENGINE=falkordb`, `OMNI_TEST_FALKORDB_URL`,
+  `METACOG_STORE=falkordb`).
+- `tests/test_graph_port.py` covers `GraphReadPort`, `FalkorDBBackend`, `GraphBackend`,
+  gate store/state-mode acceptance, and `benchmarks.storage_baseline.graph` offline.
