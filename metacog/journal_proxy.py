@@ -54,6 +54,7 @@ wiki_seeds, wiki_annotations, wiki_pending, okf_vocab
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -192,6 +193,7 @@ class ProxyJournal(ClickHouseJournal):
                  database: str = DEFAULT_DATABASE,
                  state: Optional[SQLiteJournal] = None,
                  flush_interval_s: float = 1.0,
+                 max_backoff_s: float = 60.0,
                  max_buffer: int = 50_000,
                  start_flusher: bool = True) -> None:
         super().__init__(_WriterTransport(writer, database), ctx,
@@ -209,6 +211,8 @@ class ProxyJournal(ClickHouseJournal):
         if loader is not None:
             self._load(loader)
         self.flush_interval_s = float(flush_interval_s)
+        self.max_backoff_s = max(float(max_backoff_s), self.flush_interval_s)
+        self._consecutive_failures = 0
         self._send_lock = threading.Lock()
         self._wake = threading.Event()
         self._closed = threading.Event()
@@ -270,7 +274,7 @@ class ProxyJournal(ClickHouseJournal):
                 for table, rows in by_table.items():
                     self.transport.insert(f"{self.db}.{table}", rows)
                     sent.add(table)
-            except Exception:
+            except Exception as exc:
                 keep = [(t, r) for t, r in batch if t not in sent]
                 with self._lock:
                     self._buffer[:0] = keep
@@ -278,16 +282,33 @@ class ProxyJournal(ClickHouseJournal):
                     if over > 0:
                         del self._buffer[:over]
                         self.dropped += over
-                logger.warning("omni journal: send to the proxy failed for %s "
-                               "(%d rows kept, %d dropped so far)", self.ctx,
-                               len(keep), self.dropped, exc_info=True)
+                self._consecutive_failures += 1
+                logger.warning(
+                    "omni journal: send to the proxy failed for %s "
+                    "(%d rows kept, %d dropped so far, failure #%d: %s: %s)",
+                    self.ctx, len(keep), self.dropped,
+                    self._consecutive_failures, type(exc).__name__, exc,
+                    exc_info=(self._consecutive_failures == 1),
+                )
                 return False
+            self._consecutive_failures = 0
             return True
 
     def _flush_loop(self) -> None:
         while not self._closed.is_set():
-            self._wake.wait(self.flush_interval_s)
+            if self._consecutive_failures > 0:
+                delay = min(
+                    self.flush_interval_s * (2 ** min(self._consecutive_failures, 16)),
+                    self.max_backoff_s,
+                )
+                # Back off on consecutive proxy errors rather than hammering a
+                # broken/absent proxy on every wake; close() still interrupts it.
+                self._closed.wait(delay)
+            else:
+                self._wake.wait(self.flush_interval_s)
             self._wake.clear()
+            if self._closed.is_set():
+                break
             if self._buffer:
                 self.flush()
 
@@ -319,6 +340,12 @@ class ProxyRayWriter:
 
     def __init__(self, ctx: str, *, timeout_s: float = 30.0,
                  get_handle: Optional[Callable[[str], Any]] = None) -> None:
+        if get_handle is None and importlib.util.find_spec("ray") is None:
+            raise ModuleNotFoundError(
+                "No module named 'ray' (required by OMNI_JOURNAL=proxy to reach "
+                f"{PROXY_APP_PREFIX}:{ctx})",
+                name="ray",
+            )
         self.ctx = ctx
         self.timeout_s = float(timeout_s)
         self._get_handle = get_handle or _serve_handle

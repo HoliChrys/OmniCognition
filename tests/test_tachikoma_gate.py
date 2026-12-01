@@ -1648,3 +1648,112 @@ def test_the_pickle_stays_the_library_default(monkeypatch, tmp_path):
 
     monkeypatch.delenv("METACOG_STORE", raising=False)
     assert isinstance(open_backend(str(tmp_path / "memory.pkl")), PickleBackend)
+
+
+# ── TAC-3779 (volet D): cold-start tools/list never triggers ONNX warm ────────
+
+
+def test_needs_warm_skips_protocol_and_listing_methods():
+    import json
+    from metacog.tachikoma_gate import needs_warm
+
+    for method in ("initialize", "notifications/initialized", "tools/list",
+                   "ping", "resources/list", "prompts/list"):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}).encode()
+        assert needs_warm("POST", body) is False
+
+    batch_proto = json.dumps([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ]).encode()
+    assert needs_warm("POST", batch_proto) is False
+    assert needs_warm("DELETE", b"") is False
+    assert needs_warm("GET", b"") is False
+
+    call = json.dumps({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "retrieve", "arguments": {"query": "q"}},
+    }).encode()
+    assert needs_warm("POST", call) is True
+
+    mixed_batch = json.dumps([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "retrieve", "arguments": {"query": "q"}}},
+    ]).encode()
+    assert needs_warm("POST", mixed_batch) is True
+    # Fail-safe for empty/opaque POST bodies (existing middleware tests).
+    assert needs_warm("POST", b"") is True
+    assert needs_warm("POST", b"not-json") is True
+
+
+def test_tools_list_does_not_trigger_warm_but_tools_call_does(tmp_path):
+    """TAC-3779 (volet D): `GET /api/memory/tools` runs `initialize` ->
+    `notifications/initialized` -> `tools/list`. None of those touch the ONNX
+    models, so `warm` must not run during handshake/listing, while the first
+    `tools/call` still runs `warm` off the asyncio event loop."""
+    import threading
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+    from starlette.routing import Mount
+    from starlette.testclient import TestClient
+    from metacog.defaults import SimpleEncoder
+    from metacog.mcp_server import build_app
+    from metacog.tachikoma_gate import CTX_HEADER, ContextualMemory, context_gate
+
+    warm_threads: list[int] = []
+    proxy = ContextualMemory(str(tmp_path))
+    proxy._models = (SimpleEncoder(), None)
+    inner = build_app(memory=proxy).streamable_http_app()
+
+    def record_warm():
+        warm_threads.append(threading.get_ident())
+
+    app = Starlette(
+        lifespan=inner.router.lifespan_context,
+        routes=[Mount("/", app=inner)],
+        middleware=[Middleware(context_gate(lambda _tok, _ctx: "alice", warm=record_warm))],
+    )
+
+    headers = {
+        "Authorization": "Bearer tok",
+        CTX_HEADER: "global",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:8788") as client:
+        r_init = client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "0"}},
+        })
+        assert r_init.status_code == 200, r_init.text
+        sid = r_init.headers.get("mcp-session-id")
+        assert sid
+        sess_headers = {**headers, "mcp-session-id": sid}
+
+        r_notif = client.post("/mcp", headers=sess_headers, json={
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+        assert r_notif.status_code in (200, 202), r_notif.text
+
+        r_list = client.post("/mcp", headers=sess_headers, json={
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+        })
+        assert r_list.status_code == 200, r_list.text
+        assert "retrieve" in r_list.text
+        # Handshake + listing must NEVER pay the cold ONNX warm.
+        assert warm_threads == []
+
+        # A real tool call warms once (and still reaches the tool with full body).
+        r_call = client.post("/mcp", headers=sess_headers, json={
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "status", "arguments": {}},
+        })
+        assert r_call.status_code == 200, r_call.text
+        assert len(warm_threads) == 1
+
+        # Closing the session does not trigger warm either.
+        r_del = client.delete("/mcp", headers=sess_headers)
+        assert r_del.status_code in (200, 204, 405)
+        assert len(warm_threads) == 1

@@ -341,6 +341,45 @@ def is_strict_ancestor(stage: str, ctx: str) -> bool:
     return stage != ctx and (stage == "global" or ctx.startswith(stage + "."))
 
 
+#: MCP protocol/listing JSON-RPC methods that never touch `ContextualMemory` or
+#: the ONNX models (TAC-3779): handshake, tool listing, keepalive. Keeping
+#: `warm` off them prevents `GET /api/memory/tools` from paying the cold ONNX
+#: model load (~7-14 s) on an idle or freshly started gate.
+_NO_WARM_METHODS = frozenset({
+    "initialize",
+    "notifications/initialized",
+    "tools/list",
+    "ping",
+    "resources/list",
+    "prompts/list",
+})
+
+
+def needs_warm(method: str, body: bytes) -> bool:
+    """True when the request may run a tool that uses the ONNX models.
+
+    Pure MCP handshake/listing/keepalive POSTs and non-POST requests (such as
+    session `DELETE`) never touch `ContextualMemory` and return False. Empty or
+    unreadable POST bodies stay True (fail-safe: warm off the event loop).
+    """
+    if method != "POST":
+        return False
+    if not body or not body.strip():
+        return True
+    import json
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return True
+    messages = payload if isinstance(payload, list) else [payload]
+    if not messages:
+        return True
+    for m in messages:
+        if not isinstance(m, dict) or m.get("method") not in _NO_WARM_METHODS:
+            return True
+    return False
+
+
 def recall_for_refusal(body: bytes) -> str:
     """"" when every JSON-RPC message of `body` only READS, else what is refused."""
     import json
@@ -1214,6 +1253,7 @@ def context_gate(authorize_fn: Any = None, warm: Any = None) -> Any:
             # context the recall was asked for, READ-ONLY, and only on its
             # chain. Checked before the ACL: a structural refusal costs no call.
             auth_ctx = ctx
+            body: Optional[bytes] = None
             recall_for = (request.headers.get(RECALL_FOR_HEADER) or "").strip()
             if recall_for:
                 if not valid_context_name(recall_for):
@@ -1226,9 +1266,11 @@ def context_gate(authorize_fn: Any = None, warm: Any = None) -> Any:
                         {"detail": f"{ctx!r} n'est pas un ancêtre de "
                                    f"{recall_for!r} : {RECALL_FOR_HEADER} ne "
                                    "sert que la chaîne d'héritage"}, status_code=403)
-                refused = ("la méthode HTTP " + request.method
-                           if request.method != "POST"
-                           else recall_for_refusal(await request.body()))
+                if request.method != "POST":
+                    refused = "la méthode HTTP " + request.method
+                else:
+                    body = await request.body()
+                    refused = recall_for_refusal(body)
                 if refused:
                     return JSONResponse(
                         {"detail": f"sous {RECALL_FOR_HEADER} la mémoire de "
@@ -1307,8 +1349,11 @@ def context_gate(authorize_fn: Any = None, warm: Any = None) -> Any:
                                    f"(compte {bound.pair[1]!r}) : "
                                    f"elle ne sert pas {ctx!r} (compte {pair[1]!r}) "
                                    "— une session par contexte"}, status_code=409)
-            if warm is not None:
-                await anyio.to_thread.run_sync(warm)
+            if warm is not None and request.method == "POST":
+                if body is None:
+                    body = await request.body()
+                if needs_warm(request.method, body):
+                    await anyio.to_thread.run_sync(warm)
             _current_ctx.set(ctx)
             _current_account.set(account)
             # A NARROW ACCOUNT'S STORE IS WRITTEN UNDER ITS OWN TOKEN (OO·V2·M3,

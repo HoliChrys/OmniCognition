@@ -327,3 +327,65 @@ def test_api_json_types_are_restored():
     assert tuple(row) == (7, "real")
     ev = j.collision_events()[0]
     assert ev["trigger_distance"] == 1.0 and isinstance(ev["trigger_distance"], float)
+
+
+# ── TAC-3779 (volet C): eager ray check & flush failure backoff ───────────────
+
+
+def test_proxy_ray_writer_fails_fast_when_ray_is_missing(monkeypatch):
+    """TAC-3779: when `ray` is not installed in omni's venv, `ProxyRayWriter`
+    must raise at construction instead of deferring `import ray` into the
+    background flush loop (where it trapped rows in RAM and spammed pc.log)."""
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec",
+        lambda name, *a, **kw: None if name == "ray" else real_find_spec(name, *a, **kw),
+    )
+    with pytest.raises(ModuleNotFoundError, match="ray"):
+        jp.ProxyRayWriter("global")
+
+    # Explicit handle injection (unit tests) still works without ray.
+    w = jp.ProxyRayWriter("global", get_handle=lambda _ctx: object())
+    assert w.ctx == "global"
+
+
+def test_proxy_journal_backs_off_and_deduplicates_tracebacks_on_failures(caplog):
+    """TAC-3779: repeated flush errors back off exponentially instead of
+    hammering every `flush_interval_s` with full tracebacks, and reset cleanly
+    once the proxy recovers."""
+    import logging
+    import time
+
+    attempts = []
+    fail = [True]
+
+    class FlakyWriter:
+        def append(self, table, rows):
+            attempts.append((time.monotonic(), table, len(rows)))
+            if fail[0]:
+                raise RuntimeError("proxy down")
+
+    with caplog.at_level(logging.WARNING, logger="metacog.journal_proxy"):
+        j = ProxyJournal(FlakyWriter(), "global", flush_interval_s=0.02,
+                         max_backoff_s=0.3, start_flusher=True)
+        try:
+            j.log_retrieval("q1", ["n1"])
+            # Wait 0.25s: without backoff at 20ms interval this would try ~12+ times;
+            # with 0.04s -> 0.08s -> 0.16s backoff it makes at most ~4 attempts.
+            time.sleep(0.25)
+            n_during_outage = len(attempts)
+            assert 2 <= n_during_outage <= 6, f"unexpected attempt count: {n_during_outage}"
+            # Full traceback only on failure #1, concise warnings afterwards.
+            warn_recs = [r for r in caplog.records if "send to the proxy failed" in r.getMessage()]
+            assert len(warn_recs) >= 2
+            assert bool(warn_recs[0].exc_info)
+            assert all(not r.exc_info for r in warn_recs[1:])
+
+            # Recovery resets consecutive failures and flushes buffered rows.
+            fail[0] = False
+            assert j.flush() is True
+            assert j._consecutive_failures == 0
+        finally:
+            j.close()

@@ -145,3 +145,22 @@ def test_an_unknown_state_mode_refuses_to_start(monkeypatch):
     monkeypatch.setenv(gate.STATE_ENV, "clickhouse")
     with pytest.raises(SystemExit, match="OMNI_STATE"):
         gate.require_state_mode()
+
+
+def test_usage_journal_falls_back_to_sqlite_when_ray_missing_unmocked(
+        monkeypatch, caplog):
+    """TAC-3779: without mocking `open_proxy_journal`, missing `ray` causes
+    `usage_journal_for` to log and fall back to SQLite (`None`)."""
+    import importlib.util
+    import logging
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec",
+        lambda name, *a, **kw: None if name == "ray" else real_find_spec(name, *a, **kw),
+    )
+    monkeypatch.setenv(gate.JOURNAL_ENV, "proxy")
+    monkeypatch.delenv(gate.JOURNAL_CONTEXTS_ENV, raising=False)
+    with caplog.at_level(logging.WARNING):
+        assert gate.usage_journal_for("global", "/r/global/memory.pkl") is None
+    assert "SQLite journal kept" in caplog.text and "ray" in caplog.text
